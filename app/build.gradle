@@ -12,8 +12,8 @@ android {
         applicationId "com.nvshen.chmp4"
         minSdk 26
         targetSdk 36
-        versionCode 20620
-        versionName "2.0.80-foreground-seamless-loop-photo"
+        versionCode 20621
+        versionName "2.0.81-persistent-task-photo-loop"
 
         ndk {
             abiFilters 'arm64-v8a'

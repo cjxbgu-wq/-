@@ -19,11 +19,18 @@ class VcamStreamService : Service() {
 
     companion object {
         private const val NOTIFICATION_ID = 3
+        private const val ACTION_STOP = "com.nvshen.chmp4.action.STOP_VCAM"
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            VCamManager.current?.stop()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         startForeground(NOTIFICATION_ID, buildNotification())
         return START_NOT_STICKY
     }
@@ -35,24 +42,33 @@ class VcamStreamService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, VcamStreamService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, App.CHANNEL_ID)
             .setContentTitle("虚拟摄像头运行中")
             .setContentText("视频循环解码与相机替换保持活跃")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
             .setContentIntent(pendingIntent)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "停止虚拟相机",
+                stopIntent
+            )
             .build()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // 从最近任务划掉 App 时，主动停止虚拟相机，避免 cameraserver 中残留旧画面。
-        VCamManager.current?.stop()
-        stopSelf()
+        // 从最近任务划掉界面时，前台服务和解码任务必须继续存活。
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
-        VCamManager.current?.stop()
+        // 只由“停止虚拟相机”按钮或通知动作来停止解码；系统回收服务不能主动清帧。
         super.onDestroy()
     }
 }

@@ -3361,7 +3361,7 @@ static void install_proc_hook() {
 // ─── 入口 ────────────────────────────────────────────────────────────────
 __attribute__((constructor))
 static void vcam_hook_init() {
-    diag_log("=== START pid=%d build=2.0.80-foreground-seamless-loop-photo ===\n", getpid());
+    diag_log("=== START pid=%d build=2.0.81-persistent-task-photo-loop ===\n", getpid());
 
     load_ahb_symbols();
 

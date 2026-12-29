@@ -692,7 +692,9 @@ class VCamManager(private val context: Context) {
             while (currentCoroutineContext().isActive) {
                 var inputDone = false
                 var samplesQueued = 0
-                var lastOutputMs = System.currentTimeMillis()
+                // 只有“成功发布完整帧”才算进度。旧实现任何空输出/失败转换都会
+                // 重置看门狗，厂商 codec 在回环后只吐空 Buffer 时会永远卡住。
+                var lastProgressMs = System.currentTimeMillis()
 
                 while (currentCoroutineContext().isActive) {
                     if (!inputDone) {
@@ -790,6 +792,7 @@ class VCamManager(private val context: Context) {
                                         if (ok) {
                                             val publishedSeq = nativeGetWriteSeq()
                                             publishedInLoop++
+                                            lastProgressMs = System.currentTimeMillis()
                                             if (publishedInLoop == 1 || publishedInLoop % 120 == 0) {
                                                 Log.i(TAG, "★ LOOP_FRAME loop=${controller.completedLoops} " +
                                                         "frameInLoop=$publishedInLoop seq=$publishedSeq " +
@@ -808,7 +811,6 @@ class VCamManager(private val context: Context) {
                                 runCatching { image?.close() }
                                 decoder.releaseOutputBuffer(outIdx, false)
                             }
-                            lastOutputMs = System.currentTimeMillis()
                             if (isEos) {
                                 // Image 与输出索引已完整归还。先在当前 decoder 内 seek+flush，
                                 // 回环成功就立即喂下一轮关键帧；只有失败才向外层返回并重建。
@@ -831,11 +833,13 @@ class VCamManager(private val context: Context) {
                         }
 
                         else -> {
-                            if (System.currentTimeMillis() - lastOutputMs > 3000) {
-                                Log.w(TAG, "watchdog timeout, rebuilding decoder")
-                                return DecodePassEnd.WATCHDOG_TIMEOUT
-                            }
+                            // 无输出时由循环末尾统一检查进度看门狗。
                         }
+                    }
+
+                    if (System.currentTimeMillis() - lastProgressMs > 3000L) {
+                        Log.w(TAG, "watchdog timeout: no published frame for 3000ms, rebuilding decoder")
+                        return DecodePassEnd.WATCHDOG_TIMEOUT
                     }
                 }
             }

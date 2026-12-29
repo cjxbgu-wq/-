@@ -267,10 +267,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        if (isFinishing) {
-            vcam.stop()
-            stopService(Intent(this, VcamStreamService::class.java))
-            stopService(Intent(this, FloatingWindowService::class.java))
-        }
+        // 虚拟相机的生命周期由 VcamStreamService 持有。Activity 被 Back/划掉任务
+        // 销毁时不能顺带停止解码，否则 cameraserver 会继续复用最后一帧而画面冻住。
     }
 }
