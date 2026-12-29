@@ -38,7 +38,7 @@ class FloatingWindowService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        vcam = VCamManager.current ?: VCamManager(applicationContext)
+        vcam = VCamManager.getInstance(applicationContext)
         prefs = applicationContext.getSharedPreferences("vcam_settings", MODE_PRIVATE)
         prefs.registerOnSharedPreferenceChangeListener(displaySettingsListener)
         startForeground(2, buildNotification())

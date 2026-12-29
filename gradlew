@@ -6,6 +6,11 @@
 APP_NAME="Gradle"
 APP_BASE_NAME=`basename "$0"`
 
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
 # OS specific support (must be 'true' or 'false').
 cygwin=false
 msys=false
@@ -44,7 +49,7 @@ else
 fi
 
 # Increase the JVM's initial and maximum memory allocation pool.
-DEFAULT_JVM_OPTS='-Xmx64m -Xms64m'
+DEFAULT_JVM_OPTS='-Xmx512m -Xms128m'
 
 APP_HOME=`pwd -P`
 

@@ -26,7 +26,7 @@ class App : Application() {
                 "虚拟摄像头",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "虚拟摄像头前台服务"
+                description = "虚拟摄像头循环解码与前台保活服务"
             }
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(channel)

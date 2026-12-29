@@ -1,16 +1,22 @@
 package com.nvshen.chmp4
 
 import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.media.MediaPlayer
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.*
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 每一轮本地视频播放的显示时钟；EOS 重播时必须建立新的 PTS 原点。 */
 internal class DecodeLoopClock {
@@ -41,7 +47,7 @@ internal class DecodeLoopClock {
 }
 
 internal enum class DecodePassEnd {
-    END_OF_STREAM, WATCHDOG_TIMEOUT, NO_VIDEO, DECODER_INIT_FAILED, CANCELLED
+    END_OF_STREAM, WATCHDOG_TIMEOUT, REWIND_FAILED, NO_VIDEO, DECODER_INIT_FAILED, CANCELLED
 }
 
 /** 正常 EOS 完整重建 decoder/extractor，避免依赖厂商 codec 的 EOS 后 flush 行为。 */
@@ -49,11 +55,16 @@ internal class DecodeLoopController {
     var completedLoops = 0
         private set
 
+    fun onLoopCompleted() {
+        completedLoops++
+    }
+
     fun onPassFinished(end: DecodePassEnd): Long {
         if (end == DecodePassEnd.END_OF_STREAM) completedLoops++
         return when (end) {
             DecodePassEnd.END_OF_STREAM -> 30L
             DecodePassEnd.WATCHDOG_TIMEOUT -> 200L
+            DecodePassEnd.REWIND_FAILED -> 60L
             DecodePassEnd.NO_VIDEO, DecodePassEnd.DECODER_INIT_FAILED -> 1000L
             DecodePassEnd.CANCELLED -> 0L
         }
@@ -104,6 +115,15 @@ class VCamManager(private val context: Context) {
         var current: VCamManager? = null
             private set
 
+        fun getInstance(context: Context): VCamManager {
+            current?.let { return it }
+            synchronized(this) {
+                return current ?: VCamManager(context.applicationContext).also {
+                    current = it
+                }
+            }
+        }
+
         init { System.loadLibrary("vcam") }
 
         @JvmStatic external fun nativeInit(width: Int, height: Int): Boolean
@@ -121,6 +141,13 @@ class VCamManager(private val context: Context) {
         @JvmStatic external fun nativeDestroy()
         @JvmStatic external fun nativeGetReadSeq(): Int
         @JvmStatic external fun nativeGetWriteSeq(): Int
+        @JvmStatic external fun nativeGetHookAbi(): Int
+        @JvmStatic external fun nativeGetHookPid(): Int
+        @JvmStatic external fun nativeWritePhotoJpeg(data: ByteArray, width: Int, height: Int): Boolean
+        @JvmStatic external fun nativeClearPhotoJpeg()
+        @JvmStatic external fun nativeGetPhotoSeq(): Int
+
+        private const val HOOK_ABI = 3
     }
 
     enum class Source { NONE, VIDEO_FILE, RTMP }
@@ -149,7 +176,11 @@ class VCamManager(private val context: Context) {
     private var pendingVideoPath: String? = null
 
     private var decodeJob: Job? = null
-    private var mediaPlayer: MediaPlayer? = null
+    private var photoJob: Job? = null
+    private val photoEncoding = AtomicBoolean(false)
+    private val photoGeneration = AtomicInteger(0)
+    @Volatile private var lastPhotoEncodeMs = 0L
+    private var photoPublishedCount = 0
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
     @Volatile private var starting = false
@@ -179,6 +210,10 @@ class VCamManager(private val context: Context) {
                 return false
             }
 
+            // 保证旧会话不会在 nativeInit 重置帧头后继续写入旧画面。
+            cancelDecodeJob(500)
+            cancelPhotoJob()
+
             // Buffer 链路修复候选：保留 PROC/QBC Hook、流关联、跳板与原函数调用方式。
             // 不切换全局 gralloc 属性；共享帧使用固定容量映射，避免切换视频后新旧 inode 分离。
             if (!nativeInit(pendingW, pendingH)) {
@@ -188,39 +223,41 @@ class VCamManager(private val context: Context) {
             }
 
             applyDisplayTransform()
-            // 首帧预热与 cameraserver 重启/注入并行，enabled=0 时只准备完整虚拟帧，
-            // 不向旧 Hook 开放替换；注入成功后不再重新启动解码任务。
-            pendingVideoPath?.let { path ->
-                decodeJob = scope.launch { decodeVideoLoop(path) }
+            val path = pendingVideoPath
+            if (path == null) {
+                lastError = "no video source selected"
+                nativeDestroy()
+                return false
             }
 
-            // ★ 重启 cameraserver（processCaptureResult hook 需要全新 cameraserver）
-            val restartOut = runSuCaptureMulti(
-                "killall cameraserver 2>/dev/null || kill \$(pidof cameraserver 2>/dev/null) 2>/dev/null; " +
-                        "sleep 2; echo camsrv_pid=\$(pidof cameraserver 2>/dev/null)"
-            )
-            Log.i(TAG, "restart cameraserver: $restartOut")
+            // 先在 enabled=0 时预热解码器。首帧在手才开放替换，避免第三方相机
+            // 已经打开时先吃到几秒真实黑帧；每次回环也在同一解码会话内完成。
+            decodeJob = scope.launch { decodeVideoLoop(path) }
 
-            // 清空旧日志
-            runSuCaptureMulti("rm -f $HOOK_LOG_PATH; touch $HOOK_LOG_PATH; chmod 666 $HOOK_LOG_PATH")
-
-            val ok = runInjector()
-            if (!ok) {
-                lastError = "runInjector failed: $lastInjectorOutput"
+            if (!ensureHookReady()) {
+                if (lastError.isBlank()) lastError = "hook injection failed: $lastInjectorOutput"
+                Log.e(TAG, lastError)
                 nativeSetEnabled(false)
                 cancelDecodeJob(1500)
                 nativeDestroy()
                 return false
             }
 
-            val pidMatch = Regex("pid=(\\d+)").find(lastInjectorOutput)
-            lastInjectedPid = pidMatch?.groupValues?.get(1)?.toIntOrNull() ?: -1
+            if (!awaitFirstFrame(3500L)) {
+                lastError = "decoder first frame timeout (${pendingW}x${pendingH})"
+                Log.e(TAG, lastError)
+                nativeSetEnabled(false)
+                cancelDecodeJob(1500)
+                nativeDestroy()
+                return false
+            }
 
             nativeSetEnabled(true)
             vcamActive = true
             current = this
 
-            Log.i(TAG, "VCam started shm=${pendingW}x${pendingH} (NV12) pid=$lastInjectedPid")
+            Log.i(TAG, "VCam started shm=${pendingW}x${pendingH} (NV12) pid=$lastInjectedPid " +
+                    "hookReused=${lastInjectorOutput.startsWith("reuse:")}")
             return true
         } finally {
             starting = false
@@ -233,11 +270,15 @@ class VCamManager(private val context: Context) {
             stopping = true
         }
         try {
+            if (!vcamActive && decodeJob == null) {
+                Log.d(TAG, "VCam already stopped")
+                return
+            }
             nativeSetEnabled(false)
+            cancelPhotoJob()
             cancelDecodeJob(1500)
             vcamActive = false
             nativeDestroy()
-            if (current === this) current = null
             Log.i(TAG, "VCam stopped")
         } finally {
             stopping = false
@@ -300,10 +341,225 @@ class VCamManager(private val context: Context) {
         }
     }
 
+    private fun cancelPhotoJob() {
+        photoGeneration.incrementAndGet()
+        val job = photoJob
+        photoJob = null
+        if (job != null) {
+            try {
+                kotlinx.coroutines.runBlocking {
+                    withTimeout(1000L) { job.cancelAndJoin() }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "photoJob cancel timeout: ${e.message}")
+            }
+        }
+        photoEncoding.set(false)
+        lastPhotoEncodeMs = 0L
+    }
+
+    /**
+     * 每隔约 400ms 从最新 NV12 帧异步生成一张 JPEG 放入共享内存。
+     * 系统相机拍照时 Hook 直接复制这张已完成编码的 JPEG，不再依赖
+     * cameraserver 动态加载系统 libjpeg 的版本/符号/ABI。
+     */
+    private fun schedulePhotoJpeg(nv12: ByteArray, width: Int, height: Int) {
+        val now = SystemClock.elapsedRealtime()
+        if (lastPhotoEncodeMs != 0L && now - lastPhotoEncodeMs < 400L) return
+        if (!photoEncoding.compareAndSet(false, true)) return
+        lastPhotoEncodeMs = now
+        val generation = photoGeneration.get()
+        photoJob = scope.launch {
+            try {
+                val jpeg = encodeNv12ToJpeg(nv12, width, height) ?: return@launch
+                if (!currentCoroutineContext().isActive ||
+                    generation != photoGeneration.get()) return@launch
+                if (nativeWritePhotoJpeg(jpeg, width, height)) {
+                    photoPublishedCount++
+                    if (photoPublishedCount == 1 || photoPublishedCount % 30 == 0) {
+                        Log.i(TAG, "★ PHOTO_JPEG ${width}x${height} bytes=${jpeg.size} " +
+                                "seq=${nativeGetPhotoSeq()} count=$photoPublishedCount")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "photo jpeg encode failed: ${e.message}")
+            } finally {
+                // 换视频/停止后旧任务不能把新一代的 encoding 标志提前清掉。
+                if (photoGeneration.get() == generation) {
+                    photoEncoding.set(false)
+                }
+            }
+        }
+    }
+
+    private fun encodeNv12ToJpeg(nv12: ByteArray, width: Int, height: Int): ByteArray? {
+        if (width <= 0 || height <= 0 || (width and 1) != 0 || (height and 1) != 0) return null
+        val expected = width * height * 3 / 2
+        if (nv12.size < expected) return null
+
+        // YuvImage 接受 NV21；Y 平面不变，只需交换每个 UV 对。
+        val nv21 = nv12.copyOf(expected)
+        var index = width * height
+        while (index + 1 < nv21.size) {
+            val u = nv21[index]
+            nv21[index] = nv21[index + 1]
+            nv21[index + 1] = u
+            index += 2
+        }
+        val yuv = YuvImage(nv21, ImageFormat.NV21, width, height, null)
+        val output = ByteArrayOutputStream()
+        val bounds = Rect(0, 0, width, height)
+        for (quality in intArrayOf(82, 72, 62, 52)) {
+            output.reset()
+            if (!yuv.compressToJpeg(bounds, quality, output)) return null
+            val jpeg = output.toByteArray()
+            if (jpeg.size <= 3_600_000 || quality == 52) return jpeg
+        }
+        return null
+    }
+
+    private data class CameraServerHookState(
+        val cameraPid: Int,
+        val hookLoaded: Boolean
+    )
+
+    private fun probeCameraServer(): CameraServerHookState? {
+        val out = runSuCaptureMulti(
+            "P=\$(pidof cameraserver 2>/dev/null | awk '{print \$1}'); " +
+            "echo camsrv_pid=\${P:-0}; " +
+            "if [ -n \"\$P\" ] && grep -q 'libvcam_hook' /proc/\$P/maps 2>/dev/null; then " +
+            "echo hook_loaded=1; else echo hook_loaded=0; fi"
+        )
+        val pid = Regex("camsrv_pid=(\\d+)").find(out)?.groupValues?.get(1)
+            ?.toIntOrNull() ?: return null
+        if (pid <= 0) return null
+        val loaded = Regex("hook_loaded=([01])").find(out)?.groupValues?.get(1) == "1"
+        return CameraServerHookState(pid, loaded)
+    }
+
+    /**
+     * 尽量注入当前 cameraserver，而不是每个会话都 killall + sleep 2。
+     * 只有目标进程已经加载了“不持有本代共享内存”的旧 Hook（dlopen 会返回旧
+     * handle、构造函数不会重跑）时才重启相机服务，并轮询新 pid 而非固定等待。
+     */
+    private fun ensureHookReady(): Boolean {
+        var camera = probeCameraServer()
+        val hookAbi = runCatching { nativeGetHookAbi() }.getOrDefault(0)
+        val hookPid = runCatching { nativeGetHookPid() }.getOrDefault(0)
+        if (camera != null && camera.hookLoaded &&
+            camera.cameraPid == hookPid && hookAbi == HOOK_ABI) {
+            lastInjectedPid = hookPid
+            lastInjectorOutput = "reuse:pid=$hookPid abi=$hookAbi"
+            Log.i(TAG, "reuse existing cameraserver hook pid=$hookPid abi=$hookAbi")
+            return true
+        }
+
+        if (camera == null) {
+            if (!restartCameraServerAndWait()) return false
+            camera = probeCameraServer() ?: return false
+        }
+        if (camera.hookLoaded) {
+            Log.w(TAG, "cameraserver ${camera.cameraPid} already has a hook that does not own " +
+                    "this shared memory; restarting cameraserver")
+            if (!restartCameraServerAndWait()) return false
+            camera = probeCameraServer() ?: return false
+        }
+
+        clearHookLog()
+        var injected = runInjector()
+        if (!injected) {
+            Log.w(TAG, "direct inject failed: $lastInjectorOutput; retry after cameraserver restart")
+            if (!restartCameraServerAndWait()) return false
+            camera = probeCameraServer() ?: return false
+            clearHookLog()
+            injected = runInjector()
+        }
+        if (!injected) {
+            lastError = "runInjector failed: $lastInjectorOutput"
+            return false
+        }
+
+        val expectedPid = camera.cameraPid
+        val deadline = SystemClock.elapsedRealtime() + 3000L
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val pid = runCatching { nativeGetHookPid() }.getOrDefault(0)
+            val abi = runCatching { nativeGetHookAbi() }.getOrDefault(0)
+            if (pid == expectedPid && abi == HOOK_ABI) {
+                lastInjectedPid = pid
+                Log.i(TAG, "hook handshake ready pid=$pid abi=$abi")
+                return true
+            }
+            if (Thread.currentThread().isInterrupted) break
+            try {
+                Thread.sleep(40L)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+        }
+        val pid = runCatching { nativeGetHookPid() }.getOrDefault(0)
+        val abi = runCatching { nativeGetHookAbi() }.getOrDefault(0)
+        lastError = "hook handshake timeout: cameraPid=$expectedPid hookPid=$pid abi=$abi; " +
+                lastInjectorOutput
+        Log.e(TAG, lastError)
+        return false
+    }
+
+    private fun clearHookLog() {
+        runSuCaptureMulti(
+            "rm -f $HOOK_LOG_PATH; touch $HOOK_LOG_PATH; chmod 666 $HOOK_LOG_PATH"
+        )
+    }
+
+    private fun restartCameraServerAndWait(): Boolean {
+        val out = runSuCaptureMulti(
+            """
+            OLD=${'$'}(pidof cameraserver 2>/dev/null)
+            killall cameraserver 2>/dev/null || { [ -n "${'$'}OLD" ] && kill ${'$'}OLD 2>/dev/null; }
+            i=0
+            while [ ${'$'}i -lt 60 ]; do
+              NEW=${'$'}(pidof cameraserver 2>/dev/null)
+              if [ -n "${'$'}NEW" ] && [ "${'$'}NEW" != "${'$'}OLD" ]; then
+                echo "camsrv_restarted=${'$'}NEW"
+                exit 0
+              fi
+              sleep 0.1
+              i=${'$'}((i + 1))
+            done
+            echo "camsrv_restart_timeout"
+            exit 1
+            """.trimIndent()
+        )
+        val restartedPid = Regex("camsrv_restarted=(\\d+)").find(out)?.groupValues?.get(1)
+            ?.toIntOrNull()
+        if (restartedPid == null) {
+            lastError = "cameraserver restart failed: $out"
+            Log.e(TAG, lastError)
+            return false
+        }
+        Log.i(TAG, "cameraserver restarted pid=$restartedPid")
+        return true
+    }
+
+    private fun awaitFirstFrame(timeoutMs: Long): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (runCatching { nativeGetWriteSeq() }.getOrDefault(0) > 0) return true
+            if (Thread.currentThread().isInterrupted) return false
+            try {
+                Thread.sleep(15L)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return runCatching { nativeGetWriteSeq() }.getOrDefault(0) > 0
+    }
+
     fun startVideoFile(path: String) {
-        cancelDecodeJob(1000)
-        stopSource()
-        nativeClearFrame()
+        cancelDecodeJob(1500)
+        cancelPhotoJob()
+        nativeClearPhotoJpeg()
         pendingVideoPath = path
         metadataRotation = 0
         val (w, h) = probeVideoSize(path)
@@ -315,6 +571,8 @@ class VCamManager(private val context: Context) {
             Log.w(TAG, "probe failed, fallback ${DEFAULT_W}x${DEFAULT_H}")
         }
         currentSource = Source.VIDEO_FILE
+        // 运行中换视频不提前清空共享帧：旧视频的完整帧继续供第三方相机使用，
+        // 新解码器发布首帧后以完整序号原子接管，中间不会露出真实相机或黑屏。
         if (vcamActive) decodeJob = scope.launch { decodeVideoLoop(path) }
     }
 
@@ -326,10 +584,9 @@ class VCamManager(private val context: Context) {
     }
 
     fun stopSource() {
-        decodeJob?.cancel()
-        decodeJob = null
-        try { mediaPlayer?.stop(); mediaPlayer?.release() } catch (_: Exception) {}
-        mediaPlayer = null
+        cancelDecodeJob(1000)
+        cancelPhotoJob()
+        nativeClearPhotoJpeg()
         pendingVideoPath = null
         currentSource = Source.NONE
     }
@@ -353,14 +610,15 @@ class VCamManager(private val context: Context) {
     }
 
     private suspend fun decodeVideoLoop(path: String) {
-        val controller = DecodeLoopController()
         while (currentCoroutineContext().isActive) {
+            val controller = DecodeLoopController()
             try {
-                val end = decodeVideoOnce(path, controller)
-                val delayMs = controller.onPassFinished(end)
-                if (end == DecodePassEnd.END_OF_STREAM) {
-                    Log.i(TAG, "★ LOOP_REWIND loop=${controller.completedLoops} sameSession=0 " +
-                            "flush=0 rebuild=MediaExtractor+MediaCodec lastFrame=retained")
+                val end = decodeVideoSession(path, controller)
+                val delayMs = if (end == DecodePassEnd.END_OF_STREAM) {
+                    controller.onLoopCompleted()
+                    0L
+                } else {
+                    controller.onPassFinished(end)
                 }
                 Log.i(TAG, "decode session ended=$end rebuild=MediaExtractor+MediaCodec " +
                         "completedLoops=${controller.completedLoops} lastFrame=retained")
@@ -372,7 +630,16 @@ class VCamManager(private val context: Context) {
         Log.i(TAG, "decodeVideoLoop exited")
     }
 
-    private suspend fun decodeVideoOnce(path: String, controller: DecodeLoopController): DecodePassEnd {
+    /**
+     * 一个解码会话内持续循环：EOS 后先 seekTo(0)+flush() 复用同一个
+     * MediaCodec/MediaExtractor。只有 rewind 失败或看门狗超时才销毁重建，
+     * 不再每轮回环都重新初始化硬件解码器。这样首帧预热和回环接缝都不会
+     * 因为 codec 初始化停顿数秒，且首帧在 enabled=0 时已发布到共享内存。
+     */
+    private suspend fun decodeVideoSession(
+        path: String,
+        controller: DecodeLoopController
+    ): DecodePassEnd {
         val extractor = MediaExtractor()
         extractor.setDataSource(path)
 
@@ -399,7 +666,7 @@ class VCamManager(private val context: Context) {
         applyDisplayTransform()
         var colorStandard = colorMetadata(videoFormat, MediaFormat.KEY_COLOR_STANDARD, 0)
         var colorRange = colorMetadata(videoFormat, MediaFormat.KEY_COLOR_RANGE, 0)
-        Log.i(TAG, "decodeVideoOnce: src=${srcW}x${srcH} metadataRotation=$metadataRotation " +
+        Log.i(TAG, "decodeVideoSession: src=${srcW}x${srcH} metadataRotation=$metadataRotation " +
                 "effectiveRotation=$displayRotation mirror=$displayMirror color=$colorStandard/$colorRange")
 
         val decoder = try {
@@ -413,129 +680,161 @@ class VCamManager(private val context: Context) {
         }
 
         val info = MediaCodec.BufferInfo()
-        var inputDone = false
         var frameW = srcW; var frameH = srcH
         var stride = srcW; var sliceH = srcH
         var colorFmt = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
         val loopClock = DecodeLoopClock()
-        var lastOutputMs = System.currentTimeMillis()
         var writeFailLogged = 0
         var imageFallbackLogged = 0
         var publishedInLoop = 0
 
         try {
             while (currentCoroutineContext().isActive) {
-                if (!inputDone) {
-                    val inIdx = decoder.dequeueInputBuffer(5_000)
-                    if (inIdx >= 0) {
-                        val inBuf = decoder.getInputBuffer(inIdx)!!
-                        inBuf.clear()
-                        val size = extractor.readSampleData(inBuf, 0)
-                        if (size < 0) {
-                            decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            decoder.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
-                            extractor.advance()
-                        }
-                    }
-                }
+                var inputDone = false
+                var samplesQueued = 0
+                var lastOutputMs = System.currentTimeMillis()
 
-                val outIdx = decoder.dequeueOutputBuffer(info, 5_000)
-                when {
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val fmt = decoder.outputFormat
-                        frameW = fmt.getInteger(MediaFormat.KEY_WIDTH)
-                        frameH = fmt.getInteger(MediaFormat.KEY_HEIGHT)
-                        stride = try { fmt.getInteger(MediaFormat.KEY_STRIDE) } catch (_: Exception) { frameW }
-                        sliceH = try { fmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT) } catch (_: Exception) { frameH }
-                        colorFmt = try { fmt.getInteger(MediaFormat.KEY_COLOR_FORMAT) } catch (_: Exception) {
-                            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-                        }
-                        colorStandard = colorMetadata(
-                            fmt, MediaFormat.KEY_COLOR_STANDARD, colorStandard
-                        )
-                        colorRange = colorMetadata(fmt, MediaFormat.KEY_COLOR_RANGE, colorRange)
-                        Log.i(
-                            TAG,
-                            "decoder output ${frameW}x${frameH} stride=$stride slice=$sliceH " +
-                                    "colorFmt=0x${Integer.toHexString(colorFmt)} color=$colorStandard/$colorRange"
-                        )
-                    }
-
-                    outIdx >= 0 -> {
-                        val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                        val ptsUs = info.presentationTimeUs
-                        var image: Image? = null
-                        try {
-                            // 空 EOS 只表示流结束，不能把旧输出 Buffer 再发布一次。
-                            // 带有效数据的最后一帧仍正常转换和发布。
-                            if (info.size > 0) {
-                                if (!isEos) {
-                                    val delayMs = loopClock.delayMillisForFrame(ptsUs, System.nanoTime())
-                                    if (delayMs > 0L) delay(delayMs)
+                while (currentCoroutineContext().isActive) {
+                    if (!inputDone) {
+                        val inIdx = decoder.dequeueInputBuffer(5_000)
+                        if (inIdx >= 0) {
+                            val inBuf = decoder.getInputBuffer(inIdx)!!
+                            inBuf.clear()
+                            val size = extractor.readSampleData(inBuf, 0)
+                            if (size < 0) {
+                                if (samplesQueued == 0) {
+                                    // seek 之后没有读回任何样本，不能让空 EOS 无限空转。
+                                    Log.w(TAG, "no samples after loop rewind; rebuilding decoder")
+                                    return DecodePassEnd.REWIND_FAILED
                                 }
-                                var nv12: ByteArray? = null
-                                var outW = frameW
-                                var outH = frameH
-
-                                // Image 路径能取得每个 Cb/Cr 平面的真实步长。
-                                image = try { decoder.getOutputImage(outIdx) } catch (_: Exception) { null }
-                                if (image != null) {
-                                    outW = image!!.width
-                                    outH = image!!.height
-                                    nv12 = imageToNv12(image!!)
-                                } else if (imageFallbackLogged++ < 5) {
-                                    Log.w(TAG, "getOutputImage returned null, fallback for this frame")
-                                }
-                                if (nv12 == null) {
-                                    val outBuf = decoder.getOutputBuffer(outIdx)
-                                    if (outBuf != null && frameW > 0 && frameH > 0) {
-                                        // getOutputBuffer 已设置本帧有效数据窗口，不能重置到 0。
-                                        nv12 = yuv2nv12(outBuf, frameW, frameH, stride, sliceH, colorFmt)
-                                        outW = frameW
-                                        outH = frameH
-                                    }
-                                }
-                                // 元数据角度已经在 displayTransform 中合成，不能在这里
-                                // 再做一次像素旋转。Hook 对最终角度只应用一次。
-                                if (nv12 != null && outW > 0 && outH > 0) {
-                                    val ok = nativeWriteFrameYUV(
-                                        nv12, outW, outH, colorStandard, colorRange
-                                    )
-                                    if (ok) {
-                                        val publishedSeq = nativeGetWriteSeq()
-                                        publishedInLoop++
-                                        if (publishedInLoop == 1 || publishedInLoop % 120 == 0) {
-                                            Log.i(TAG, "★ LOOP_FRAME loop=${controller.completedLoops} " +
-                                                    "frameInLoop=$publishedInLoop seq=$publishedSeq " +
-                                                    "ptsUs=$ptsUs size=${outW}x$outH")
-                                        }
-                                    } else if (writeFailLogged < 5) {
-                                        Log.e(TAG, "nativeWriteFrameYUV FAILED frame=${outW}x${outH}")
-                                        writeFailLogged++
-                                    }
-                                }
+                                decoder.queueInputBuffer(
+                                    inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                decoder.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                                samplesQueued++
+                                extractor.advance()
                             }
-                        } finally {
-                            // getOutputImage 与 releaseOutputBuffer 是两层不同所有权：
-                            // 先关闭 Image 归还底层引用，再释放 codec 输出索引。
-                            runCatching { image?.close() }
-                            decoder.releaseOutputBuffer(outIdx, false)
-                        }
-                        lastOutputMs = System.currentTimeMillis()
-                        if (isEos) {
-                            // Image 与输出索引已在 finally 中完整归还。现在退出本 pass，
-                            // 由外层重新创建 decoder/extractor；最后完整虚拟帧保持发布，
-                            // 不 flush 厂商 codec，也不清空共享帧或退回真实相机。
-                            return DecodePassEnd.END_OF_STREAM
                         }
                     }
 
-                    else -> {
-                        if (System.currentTimeMillis() - lastOutputMs > 3000) {
-                            Log.w(TAG, "watchdog timeout, rebuilding decoder")
-                            return DecodePassEnd.WATCHDOG_TIMEOUT
+                    val outIdx = decoder.dequeueOutputBuffer(info, 5_000)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val fmt = decoder.outputFormat
+                            frameW = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                            frameH = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                            stride = try { fmt.getInteger(MediaFormat.KEY_STRIDE) } catch (_: Exception) { frameW }
+                            sliceH = try { fmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT) } catch (_: Exception) { frameH }
+                            colorFmt = try { fmt.getInteger(MediaFormat.KEY_COLOR_FORMAT) } catch (_: Exception) {
+                                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+                            }
+                            colorStandard = colorMetadata(
+                                fmt, MediaFormat.KEY_COLOR_STANDARD, colorStandard
+                            )
+                            colorRange = colorMetadata(fmt, MediaFormat.KEY_COLOR_RANGE, colorRange)
+                            Log.i(
+                                TAG,
+                                "decoder output ${frameW}x${frameH} stride=$stride slice=$sliceH " +
+                                        "colorFmt=0x${Integer.toHexString(colorFmt)} color=$colorStandard/$colorRange"
+                            )
+                        }
+
+                        outIdx >= 0 -> {
+                            val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            val ptsUs = info.presentationTimeUs
+                            var image: Image? = null
+                            try {
+                                // 空 EOS 只表示流结束，不能把旧输出 Buffer 再发布一次。
+                                // 带有效数据的最后一帧仍正常转换和发布。
+                                if (info.size > 0) {
+                                    if (!isEos) {
+                                        val delayMs = loopClock.delayMillisForFrame(
+                                            ptsUs, System.nanoTime()
+                                        )
+                                        if (delayMs > 0L) delay(delayMs)
+                                    }
+                                    var nv12: ByteArray? = null
+                                    var outW = frameW
+                                    var outH = frameH
+
+                                    // Image 路径能取得每个 Cb/Cr 平面的真实步长。
+                                    image = try {
+                                        decoder.getOutputImage(outIdx)
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                    if (image != null) {
+                                        outW = image!!.width
+                                        outH = image!!.height
+                                        nv12 = imageToNv12(image!!)
+                                    } else if (imageFallbackLogged++ < 5) {
+                                        Log.w(TAG, "getOutputImage returned null, fallback for this frame")
+                                    }
+                                    if (nv12 == null) {
+                                        val outBuf = decoder.getOutputBuffer(outIdx)
+                                        if (outBuf != null && frameW > 0 && frameH > 0) {
+                                            // getOutputBuffer 已设置本帧有效数据窗口，不能重置到 0。
+                                            nv12 = yuv2nv12(outBuf, frameW, frameH, stride, sliceH, colorFmt)
+                                            outW = frameW
+                                            outH = frameH
+                                        }
+                                    }
+                                    // 元数据角度已经在 displayTransform 中合成，不能在这里
+                                    // 再做一次像素旋转。Hook 对最终角度只应用一次。
+                                    if (nv12 != null && outW > 0 && outH > 0) {
+                                        val ok = nativeWriteFrameYUV(
+                                            nv12, outW, outH, colorStandard, colorRange
+                                        )
+                                        if (ok) {
+                                            val publishedSeq = nativeGetWriteSeq()
+                                            publishedInLoop++
+                                            if (publishedInLoop == 1 || publishedInLoop % 120 == 0) {
+                                                Log.i(TAG, "★ LOOP_FRAME loop=${controller.completedLoops} " +
+                                                        "frameInLoop=$publishedInLoop seq=$publishedSeq " +
+                                                    "ptsUs=$ptsUs size=${outW}x$outH")
+                                            }
+                                            schedulePhotoJpeg(nv12, outW, outH)
+                                        } else if (writeFailLogged < 5) {
+                                            Log.e(TAG, "nativeWriteFrameYUV FAILED frame=${outW}x${outH}")
+                                            writeFailLogged++
+                                        }
+                                    }
+                                }
+                            } finally {
+                                // getOutputImage 与 releaseOutputBuffer 是两层不同所有权：
+                                // 先关闭 Image 归还底层引用，再释放 codec 输出索引。
+                                runCatching { image?.close() }
+                                decoder.releaseOutputBuffer(outIdx, false)
+                            }
+                            lastOutputMs = System.currentTimeMillis()
+                            if (isEos) {
+                                // Image 与输出索引已完整归还。先在当前 decoder 内 seek+flush，
+                                // 回环成功就立即喂下一轮关键帧；只有失败才向外层返回并重建。
+                                controller.onLoopCompleted()
+                                if (!rewindForNextLoop(extractor, decoder)) {
+                                    return DecodePassEnd.REWIND_FAILED
+                                }
+                                // flush 会撤销 Codec 特定数据；从循环开头重新喂 CSD，
+                                // 否则部分硬件解码器在第二圈直接停止输出。
+                                if (!queueCodecConfig(decoder, videoFormat)) {
+                                    Log.w(TAG, "in-session loop CSD resubmit failed")
+                                    return DecodePassEnd.REWIND_FAILED
+                                }
+                                loopClock.resetForNextLoop()
+                                publishedInLoop = 0
+                                Log.i(TAG, "★ LOOP_REWIND loop=${controller.completedLoops} " +
+                                        "sameSession=1 flush=1 seek=0 rebuild=0 lastFrame=retained")
+                                break
+                            }
+                        }
+
+                        else -> {
+                            if (System.currentTimeMillis() - lastOutputMs > 3000) {
+                                Log.w(TAG, "watchdog timeout, rebuilding decoder")
+                                return DecodePassEnd.WATCHDOG_TIMEOUT
+                            }
                         }
                     }
                 }
@@ -545,6 +844,47 @@ class VCamManager(private val context: Context) {
             extractor.release()
         }
         return DecodePassEnd.CANCELLED
+    }
+
+    private fun rewindForNextLoop(extractor: MediaExtractor, decoder: MediaCodec): Boolean {
+        return try {
+            extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            decoder.flush()
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "in-session loop rewind failed: ${e.javaClass.simpleName}: ${e.message}")
+            false
+        }
+    }
+
+    private fun queueCodecConfig(decoder: MediaCodec, format: MediaFormat): Boolean {
+        for (key in arrayOf("csd-0", "csd-1", "csd-2")) {
+            val source = try {
+                format.getByteBuffer(key)?.duplicate()
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (!source.hasRemaining()) continue
+            val deadline = SystemClock.elapsedRealtime() + 1000L
+            var queued = false
+            while (SystemClock.elapsedRealtime() < deadline) {
+                val index = decoder.dequeueInputBuffer(5_000)
+                if (index >= 0) {
+                    val input = decoder.getInputBuffer(index) ?: return false
+                    input.clear()
+                    if (input.capacity() < source.remaining()) return false
+                    input.put(source)
+                    val size = source.position()
+                    decoder.queueInputBuffer(
+                        index, 0, size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                    )
+                    queued = true
+                    break
+                }
+            }
+            if (!queued) return false
+        }
+        return true
     }
 
     private var layoutLogged = false
@@ -659,6 +999,7 @@ class VCamManager(private val context: Context) {
             "'vcam_hook|vcam_injector|vcam_jni|PAC|★DR|" +
             "★ \\[PROC\\]|ProcCap|processCaptureResult|" +
             "AHB layout|frame replaced|not aligned|target=0|LOOP_REWIND|LOOP_FRAME|" +
+            "PHOTO_JPEG|JPEG_REPLACED|JPEG_REPLACE_FAIL|" +
             "decode session ended' " +
             "| tail -200"
         ))

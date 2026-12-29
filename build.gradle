@@ -1,4 +1,5 @@
 plugins {
-    id 'com.android.application' version '8.2.2' apply false
-    id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+    // compileSdk/targetSdk 36 需要 AGP 8.9.0+；8.2.2 仅正式支持到 API 34。
+    id 'com.android.application' version '8.9.1' apply false
+    id 'org.jetbrains.kotlin.android' version '2.2.20' apply false
 }

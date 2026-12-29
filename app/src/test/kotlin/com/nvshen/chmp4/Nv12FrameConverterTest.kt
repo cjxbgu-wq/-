@@ -225,8 +225,18 @@ class DecodeLoopControllerTest {
         val controller = DecodeLoopController()
         assertEquals(200L, controller.onPassFinished(DecodePassEnd.WATCHDOG_TIMEOUT))
         assertEquals(0, controller.completedLoops)
+        assertEquals(60L, controller.onPassFinished(DecodePassEnd.REWIND_FAILED))
+        assertEquals(0, controller.completedLoops)
         assertEquals(1000L, controller.onPassFinished(DecodePassEnd.DECODER_INIT_FAILED))
         assertEquals(0, controller.completedLoops)
+    }
+
+    @Test
+    fun inSessionRewindCountsEveryCompletedLoopWithoutRebuild() {
+        val controller = DecodeLoopController()
+        controller.onLoopCompleted()
+        controller.onLoopCompleted()
+        assertEquals(2, controller.completedLoops)
     }
 }
 

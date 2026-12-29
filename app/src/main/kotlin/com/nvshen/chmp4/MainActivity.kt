@@ -16,7 +16,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
@@ -50,7 +52,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        vcam = VCamManager(this)
+        // 与前台服务、悬浮窗共享同一个管理器；Activity 重建或切到后台不会丢解码任务。
+        vcam = VCamManager.getInstance(applicationContext)
 
         tvStatus    = findViewById(R.id.tvStatus)
         tvSource    = findViewById(R.id.tvSource)
@@ -65,7 +68,13 @@ class MainActivity : AppCompatActivity() {
         switchAutoRotate = findViewById(R.id.switchAutoRotate)
         syncDisplayControls()
 
-        btnStop.isEnabled = false
+        if (vcam.vcamActive) {
+            tvStatus.text = "状态: 运行中 ✓"
+            btnStart.isEnabled = false
+            btnStop.isEnabled = true
+        } else {
+            btnStop.isEnabled = false
+        }
 
         btnStart.setOnClickListener { startVCam() }
         btnStop.setOnClickListener  { stopVCam()  }
@@ -141,6 +150,9 @@ class MainActivity : AppCompatActivity() {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO)
                 != PackageManager.PERMISSION_GRANTED)
                 perms.add(Manifest.permission.READ_MEDIA_VIDEO)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED)
+                perms.add(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
                 != PackageManager.PERMISSION_GRANTED)
@@ -155,27 +167,45 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "请先选择视频来源", Toast.LENGTH_SHORT).show()
             return
         }
+        btnStart.isEnabled = false
+        btnStop.isEnabled = false
+        tvStatus.text = "状态: 正在预热首帧…"
+        // 先进入前台服务状态，再执行 root/注入/解码等待；切到第三方相机后进程不再被冻结。
+        ContextCompat.startForegroundService(
+            this, Intent(this, VcamStreamService::class.java)
+        )
         lifecycleScope.launch {
-            val ok = vcam.start()
-            runOnUiThread {
-                if (ok) {
-                    tvStatus.text = "状态: 运行中 ✓"
-                    btnStart.isEnabled = false
-                    btnStop.isEnabled  = true
-                } else {
-                    tvStatus.text = "状态: 启动失败"
-                    Toast.makeText(this@MainActivity, "启动失败，请确认已授予Root权限", Toast.LENGTH_LONG).show()
-                }
+            val ok = withContext(Dispatchers.IO) { vcam.start() }
+            if (ok) {
+                tvStatus.text = "状态: 运行中 ✓"
+                btnStart.isEnabled = false
+                btnStop.isEnabled  = true
+            } else {
+                stopService(Intent(this@MainActivity, VcamStreamService::class.java))
+                tvStatus.text = "状态: 启动失败"
+                btnStart.isEnabled = true
+                btnStop.isEnabled = false
+                val detail = vcam.lastError.take(160)
+                Toast.makeText(
+                    this@MainActivity,
+                    "启动失败，请确认 Root 与视频文件可用\n$detail",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }
 
     private fun stopVCam() {
-        vcam.stop()
-        tvStatus.text = "状态: 已停止"
-        btnStart.isEnabled = true
-        btnStop.isEnabled  = false
+        btnStop.isEnabled = false
+        tvStatus.text = "状态: 正在停止…"
+        stopService(Intent(this, VcamStreamService::class.java))
         stopService(Intent(this, FloatingWindowService::class.java))
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) { vcam.stop() }
+            tvStatus.text = "状态: 已停止"
+            btnStart.isEnabled = true
+            btnStop.isEnabled = false
+        }
     }
 
     private fun showRtmpDialog() {
@@ -237,6 +267,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        if (isFinishing) vcam.stop()
+        if (isFinishing) {
+            vcam.stop()
+            stopService(Intent(this, VcamStreamService::class.java))
+            stopService(Intent(this, FloatingWindowService::class.java))
+        }
     }
 }

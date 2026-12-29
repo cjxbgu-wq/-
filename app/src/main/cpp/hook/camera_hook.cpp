@@ -31,6 +31,7 @@
 
 #define VCAM_SHM_PATH   "/data/local/tmp/vcam_shm"
 #define VCAM_MAGIC      0x4D414356u
+#define VCAM_HOOK_ABI   3u
 #define VCAM_LOG_PATH   "/data/local/tmp/vcam_hook.log"
 
 #define VCAM_FMT_RGBA   1
@@ -59,6 +60,9 @@
 #define GRALLOC_USAGE_HW_VIDEO_ENCODER                   0x10000ULL
 // Qualcomm 公开 gralloc 定义中的 UBWC 分配位；只用于本次目标请求协商。
 #define QCOM_USAGE_PRIVATE_ALLOC_UBWC                    0x10000000ULL
+#define VCAM_MAX_FRAME_PIXELS (1920LL * 1080LL)
+#define VCAM_MAX_PHOTO_BYTES (4u * 1024u * 1024u)
+#define VCAM_PHOTO_OFFSET (512u + (size_t)VCAM_MAX_FRAME_PIXELS * 3u / 2u)
 
 struct VCamShm {
     volatile uint32_t magic;
@@ -73,10 +77,22 @@ struct VCamShm {
     volatile int32_t  color_standard;
     volatile int32_t  color_range;
     volatile int32_t  rotation;     // 用户显示旋转：0/90/180/270，先旋转再镜像
-    uint8_t  _pad[464];
+    volatile uint32_t hook_abi;     // 当前加载的 Hook 与帧头 ABI 版本
+    volatile int32_t  hook_pid;     // 实际 mmap 此 inode 的 cameraserver pid
+    volatile uint32_t photo_write_seq;
+    volatile uint32_t photo_size;
+    volatile int32_t  photo_width;
+    volatile int32_t  photo_height;
+    uint8_t  _pad[440];
     uint8_t  frame[0];
 };
 static_assert(offsetof(VCamShm, rotation) == 44, "VCamShm rotation ABI mismatch");
+static_assert(offsetof(VCamShm, hook_abi) == 48, "VCamShm hook ABI mismatch");
+static_assert(offsetof(VCamShm, hook_pid) == 52, "VCamShm hook pid mismatch");
+static_assert(offsetof(VCamShm, photo_write_seq) == 56, "VCamShm photo seq mismatch");
+static_assert(offsetof(VCamShm, photo_size) == 60, "VCamShm photo size mismatch");
+static_assert(offsetof(VCamShm, photo_width) == 64, "VCamShm photo width mismatch");
+static_assert(offsetof(VCamShm, photo_height) == 68, "VCamShm photo height mismatch");
 static_assert(offsetof(VCamShm, frame) == 512, "VCamShm ABI mismatch");
 
 #define TAG "vcam_hook"
@@ -106,7 +122,6 @@ static void diag_log(const char* fmt, ...) {
 
 static VCamShm* g_shm      = nullptr;
 static size_t   g_shm_size = 0;
-static uint8_t* g_tramp_page = nullptr;
 
 struct HookSlot {
     uint8_t   backup[HOOK_STUB_SIZE];
@@ -1895,6 +1910,7 @@ struct JpegEncodeState {
     unsigned long encodedSize;
     uint8_t* row;
     int* xMap;
+    bool created;
 };
 
 static bool valid_encoded_jpeg(const uint8_t* data, size_t size) {
@@ -1903,10 +1919,60 @@ static bool valid_encoded_jpeg(const uint8_t* data, size_t size) {
            data[size - 2] == 0xFF && data[size - 1] == 0xD9;
 }
 
+struct PhotoSnapshot {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    int width = 0;
+    int height = 0;
+    uint32_t seq = 0;
+};
+static thread_local SourceSnapshotStorage tl_photo_snapshot;
+
+// App 已用 Android 的 JPEG 编码器生成好完整照片。Hook 只做 seqlock 快照，
+// 不依赖 cameraserver 的 libjpeg 版本、符号导出或 ABI，可覆盖绝大多数照片流。
+static bool snapshot_shared_photo(PhotoSnapshot& out) {
+    out = {};
+    if (!g_shm || g_shm->magic != VCAM_MAGIC || !g_shm->enabled) return false;
+    if (g_shm_size < VCAM_PHOTO_OFFSET + VCAM_MAX_PHOTO_BYTES) return false;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t beginSeq = __atomic_load_n(&g_shm->photo_write_seq, __ATOMIC_ACQUIRE);
+        if (beginSeq == 0 || (beginSeq & 1u)) return false;
+        uint32_t size = __atomic_load_n(&g_shm->photo_size, __ATOMIC_ACQUIRE);
+        int width = g_shm->photo_width;
+        int height = g_shm->photo_height;
+        if (size < 4 || size > VCAM_MAX_PHOTO_BYTES ||
+            width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+            return false;
+        }
+        if (size > tl_photo_snapshot.capacity) {
+            void* resized = realloc(tl_photo_snapshot.data, size);
+            if (!resized) return false;
+            tl_photo_snapshot.data = (uint8_t*)resized;
+            tl_photo_snapshot.capacity = size;
+        }
+        memcpy(tl_photo_snapshot.data,
+               (const uint8_t*)g_shm + VCAM_PHOTO_OFFSET, size);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t endSeq = __atomic_load_n(&g_shm->photo_write_seq, __ATOMIC_ACQUIRE);
+        if (beginSeq != endSeq) continue;
+        if (g_shm->magic != VCAM_MAGIC || !g_shm->enabled) return false;
+        if (!valid_encoded_jpeg(tl_photo_snapshot.data, size)) return false;
+        out.data = tl_photo_snapshot.data;
+        out.size = size;
+        out.width = width;
+        out.height = height;
+        out.seq = beginSeq;
+        return true;
+    }
+    return false;
+}
+
 static bool encode_source_jpeg(const SourceFrame& src, int dstW, int dstH,
                                EncodedJpeg& out,
                                const uint8_t* exifApp1 = nullptr,
-                               size_t exifApp1Size = 0) {
+                               size_t exifApp1Size = 0,
+                               int quality = 90) {
     out = {};
     if (dstW <= 0 || dstH <= 0 || dstW > 16384 || dstH > 16384 ||
         (exifApp1Size > 0 && (!exifApp1 || exifApp1Size < 6 || exifApp1Size > 65537)) ||
@@ -1926,7 +1992,7 @@ static bool encode_source_jpeg(const SourceFrame& src, int dstW, int dstH,
     state->cinfo.err = g_jpeg.std_error(&state->error.base);
     state->error.base.error_exit = vcam_jpeg_error_exit;
     if (setjmp(state->error.jump)) {
-        g_jpeg.destroy_compress(&state->cinfo);
+        if (state->created) g_jpeg.destroy_compress(&state->cinfo);
         diag_log("★ JPEG_ENCODE_FAIL %s\n",
                  state->error.message[0] ? state->error.message : "libjpeg error");
         free(state->encoded);
@@ -1937,13 +2003,14 @@ static bool encode_source_jpeg(const SourceFrame& src, int dstW, int dstH,
     }
 
     g_jpeg.create_compress(&state->cinfo, JPEG_LIB_VERSION, sizeof(state->cinfo));
+    state->created = true;
     g_jpeg.mem_dest(&state->cinfo, &state->encoded, &state->encodedSize);
     state->cinfo.image_width = (JDIMENSION)dstW;
     state->cinfo.image_height = (JDIMENSION)dstH;
     state->cinfo.input_components = 3;
     state->cinfo.in_color_space = JCS_RGB;
     g_jpeg.set_defaults(&state->cinfo);
-    g_jpeg.set_quality(&state->cinfo, 90, TRUE);
+    g_jpeg.set_quality(&state->cinfo, quality, TRUE);
     g_jpeg.start_compress(&state->cinfo, TRUE);
     if (exifApp1 && exifApp1Size >= 6) {
         // exifApp1 包含 FF E1 与两字节长度；libjpeg 只接收标记负载。
@@ -2091,13 +2158,61 @@ static OriginalJpegMetadata read_original_jpeg_metadata(const uint8_t* data, siz
     return out;
 }
 
+struct JpegBlobWriteResult {
+    size_t jpegSize = 0;
+    bool exifUsed = false;
+};
+
+// 把完整 JPEG 写入 AHB：先放 SOI，再按需插入原照片 EXIF APP1，然后接 JPEG
+// 主体；旧真实照片剩余区域全部清零，最后把 AOSP trailer 写在 gralloc 缓冲区末尾。
+static bool write_jpeg_blob(uint8_t* data, size_t capacity,
+                            const uint8_t* jpeg, size_t jpegSize,
+                            const OriginalJpegMetadata* original,
+                            JpegBlobWriteResult& result) {
+    result = {};
+    if (!data || !valid_encoded_jpeg(jpeg, jpegSize) ||
+        capacity < sizeof(Camera3JpegBlob) + 4 ||
+        jpegSize > capacity - sizeof(Camera3JpegBlob)) {
+        return false;
+    }
+    const size_t payloadLimit = capacity - sizeof(Camera3JpegBlob);
+    const uint8_t* exif = nullptr;
+    size_t exifSize = 0;
+    if (original && original->exifApp1 && original->exifApp1Size >= 6 &&
+        original->exifApp1Size <= 65537 &&
+        jpegSize + original->exifApp1Size <= payloadLimit) {
+        exif = original->exifApp1;
+        exifSize = original->exifApp1Size;
+    }
+
+    size_t position = 0;
+    data[position++] = 0xFF;
+    data[position++] = 0xD8;
+    if (exifSize > 0) {
+        memcpy(data + position, exif, exifSize);
+        position += exifSize;
+    }
+    memcpy(data + position, jpeg + 2, jpegSize - 2);
+    position += jpegSize - 2;
+    if (position < payloadLimit) {
+        memset(data + position, 0, payloadLimit - position);
+    }
+    Camera3JpegBlob trailer = {
+        CAMERA3_JPEG_BLOB_ID, 0, (uint32_t)position
+    };
+    memcpy(data + capacity - sizeof(trailer), &trailer, sizeof(trailer));
+    result.jpegSize = position;
+    result.exifUsed = exifSize > 0;
+    return true;
+}
+
 static bool replace_anwb_jpeg(void* ahb, const AHBDesc& desc, int fenceFd,
                               const SourceFrame& src, const StreamRouteInfo* route) {
-    // 与参考实现一致：实际 BLOB 已经足以说明格式和容量。路由只用于诊断，
-    // 缺失、过期或 configureStreams 容量不一致都不能阻断有效 JPEG 替换。
+    // BLOB 格式没有 UBWC 压缩布局，锁定成功后由容量×1 与真实 SOI/EOI 决定能否写入。
+    // 路由只用于诊断；旧缓存容量不能阻断真实相机照片的替换。
     if (desc.layers != 1 || desc.height != 1 || desc.width < 64 ||
         desc.width > 256u * 1024u * 1024u ||
-        !g_ahb_lock || !g_ahb_unlock || (desc.usage & QCOM_USAGE_PRIVATE_ALLOC_UBWC) != 0) {
+        !g_ahb_lock || !g_ahb_unlock) {
         diag_log("★ JPEG_CAPACITY_OR_LAYOUT_REJECT route=%p configuredSize=%u "
                  "desc=%ux%u layers=%u usage=0x%llx\n", (const void*)route,
                  route ? route->buffer_size : 0, desc.width, desc.height, desc.layers,
@@ -2109,58 +2224,80 @@ static bool replace_anwb_jpeg(void* ahb, const AHBDesc& desc, int fenceFd,
 
     int lockFence = dup_fence_for_lock(fenceFd);
     if (fenceFd >= 0 && lockFence < 0) return false;
-    void* data = nullptr;
+    void* dataPtr = nullptr;
     int32_t lr = g_ahb_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
-                            lockFence, nullptr, &data);
-    if (lr != 0 || !data) {
+                            lockFence, nullptr, &dataPtr);
+    if (lr != 0 || !dataPtr) {
         if (lr == 0) g_ahb_unlock(ahb, nullptr);
-        diag_log("★ JPEG_LOCK_FAIL result=%d data=%p; original photo preserved\n", lr, data);
+        diag_log("★ JPEG_LOCK_FAIL result=%d data=%p; original photo preserved\n", lr, dataPtr);
         return false;
     }
+    uint8_t* data = (uint8_t*)dataPtr;
+    OriginalJpegMetadata original = read_original_jpeg_metadata(data, capacity);
+    PhotoSnapshot shared;
+    const bool sharedValid = snapshot_shared_photo(shared);
+    JpegBlobWriteResult written;
+    bool replaced = false;
+    bool usedShared = false;
+    int usedQuality = 0;
+    int sharedWidth = sharedValid ? shared.width : 0;
+    int sharedHeight = sharedValid ? shared.height : 0;
 
-    OriginalJpegMetadata original = read_original_jpeg_metadata((const uint8_t*)data, capacity);
-    if (!original.valid) {
-        diag_log("★ JPEG_ORIGINAL_INVALID actualCapacity=%zu originalSize=%zu "
-                 "configured=%u reason=SOI_EOI_SOF_NOT_FOUND; original photo preserved\n",
-                 capacity, original.jpegSize, configuredSize);
-        g_ahb_unlock(ahb, nullptr);
-        return false;
+    // 首选 App 侧已编码好的 JPEG：完全绕过 cameraserver 的 libjpeg 依赖。
+    if (sharedValid &&
+        write_jpeg_blob(data, capacity, shared.data, shared.size, &original, written)) {
+        replaced = true;
+        usedShared = true;
+        usedQuality = 0;
     }
 
-    EncodedJpeg jpeg;
-    bool encoded = encode_source_jpeg(src, original.width, original.height, jpeg,
-                                      original.exifApp1, original.exifApp1Size);
+    // 旧 App/首帧尚未生成共享 JPEG，或共享照片大于本帧 BLOB 容量时，退回本地编码。
+    // 容量不足会逐级降低 JPEG 质量，避免替换帧较大时静默保留真实照片。
+    if (!replaced && original.valid) {
+        static const int qualities[] = {90, 80, 70, 60, 50, 40};
+        for (int quality : qualities) {
+            EncodedJpeg encoded;
+            if (!encode_source_jpeg(src, original.width, original.height, encoded,
+                                    original.exifApp1, original.exifApp1Size, quality)) {
+                break;
+            }
+            bool fit = write_jpeg_blob(data, capacity, encoded.data, encoded.size,
+                                       nullptr, written);
+            free(encoded.data);
+            if (fit) {
+                replaced = true;
+                usedQuality = quality;
+                break;
+            }
+        }
+    }
+
+    const bool originalValid = original.valid;
+    const size_t originalSize = original.jpegSize;
+    const size_t exifSize = original.exifApp1Size;
+    const int originalWidth = original.width;
+    const int originalHeight = original.height;
     free(original.exifApp1);
-    if (!encoded) {
-        g_ahb_unlock(ahb, nullptr);
-        diag_log("★ JPEG_ENCODE_UNAVAILABLE image=%dx%d originalValid=%d exif=%zu; "
-                 "original photo preserved\n", original.width, original.height,
-                 (int)original.valid, original.exifApp1Size);
-        return false;
-    }
-    if ((size_t)jpeg.size + sizeof(Camera3JpegBlob) > capacity) {
-        diag_log("★ JPEG_TOO_LARGE encoded=%u configured=%u actualCapacity=%zu; "
-                 "original photo preserved\n", jpeg.size, configuredSize, capacity);
-        free(jpeg.data);
-        g_ahb_unlock(ahb, nullptr);
+    g_ahb_unlock(ahb, nullptr);
+
+    if (!replaced) {
+        diag_log("★ JPEG_REPLACE_FAIL actualCapacity=%zu originalSize=%zu configured=%u "
+                 "originalValid=%d sharedValid=%d sharedBytes=%zu sharedImage=%dx%d; "
+                 "original photo preserved\n", capacity, originalSize, configuredSize,
+                 (int)originalValid, (int)sharedValid, shared.size,
+                 sharedWidth, sharedHeight);
         return false;
     }
 
-    memcpy(data, jpeg.data, jpeg.size);
-    // 参考路径会清理新 JPEG 后面的旧图数据，避免新图更小时残留真实照片内容。
-    if ((size_t)jpeg.size < original.jpegSize) {
-        memset((uint8_t*)data + jpeg.size, 0, original.jpegSize - jpeg.size);
-    }
-    Camera3JpegBlob trailer = {CAMERA3_JPEG_BLOB_ID, 0, jpeg.size};
-    memcpy((uint8_t*)data + capacity - sizeof(trailer), &trailer, sizeof(trailer));
-    g_ahb_unlock(ahb, nullptr);
-    diag_log("★ JPEG_REPLACED image=%dx%d encoded=%u originalSize=%zu configured=%u "
-             "actualCapacity=%zu trailerOffset=%zu originalValid=%d exifPreserved=%zu "
-             "SOI=1 EOI=1 rotation=%d mirror=%d\n", original.width, original.height,
-             jpeg.size, original.jpegSize, configuredSize, capacity,
-             capacity - sizeof(trailer), (int)original.valid, original.exifApp1Size,
-             normalize_rotation(src.rotation), (int)src.mirror);
-    free(jpeg.data);
+    diag_log("★ JPEG_REPLACED image=%dx%d encoded=%zu originalSize=%zu configured=%u "
+             "actualCapacity=%zu trailerOffset=%zu shared=%d originalValid=%d "
+             "exifPreserved=%zu SOI=1 EOI=1 rotation=%d mirror=%d quality=%d\n",
+             usedShared ? sharedWidth : originalWidth,
+             usedShared ? sharedHeight : originalHeight,
+             written.jpegSize, originalSize, configuredSize, capacity,
+             capacity - sizeof(Camera3JpegBlob), (int)usedShared, (int)originalValid,
+             written.exifUsed ? exifSize : 0,
+             normalize_rotation(src.rotation), (int)src.mirror, usedQuality);
     return true;
 }
 
@@ -2922,7 +3059,7 @@ static bool resolve_b_target(uintptr_t target, uintptr_t* out_target) {
 }
 
 static bool install_hook(HookSlot* slot, uintptr_t target, void* hook_fn,
-                         uint8_t* tramp_mem, const char* name, int depth = 0) {
+                         const char* name, int depth = 0) {
     if (depth > 4) { diag_log("★ [%s] depth>4\n", name); return false; }
     if (!target) { diag_log("★ [%s] target=0\n", name); return false; }
     if (slot->installed) return true;
@@ -2943,21 +3080,41 @@ static bool install_hook(HookSlot* slot, uintptr_t target, void* hook_fn,
             if (base && next > base && next < base + 0x4000000) {
                 diag_log("★ [%s] follow B: 0x%lx -> 0x%lx\n",
                          name, (unsigned long)target, (unsigned long)next);
-                return install_hook(slot, next, hook_fn, tramp_mem, name, depth + 1);
+                return install_hook(slot, next, hook_fn, name, depth + 1);
             }
         }
         return false;
     }
 
+    // 每个 Hook 独享一整页 trampoline：先把 16 字节原指令副本和跳回指令写入，
+    // 再将本页改成 RX，最后才改目标函数入口。旧实现共用 RW 页，先改入口、
+    // 1 秒后才统一 mprotect(RX)，期间 cameraserver 其他线程命中 Hook 会跳到
+    // 不可执行页直接崩溃。独立页也避免后续 mprotect 影响已经生效的 trampoline。
+    size_t pageSize = hook_page_size();
+    uint8_t* tramp = (uint8_t*)mmap(nullptr, pageSize, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) {
+        diag_log("★ [%s] trampoline mmap failed: %s\n", name, strerror(errno));
+        return false;
+    }
+    memcpy(slot->backup, (void*)target, HOOK_STUB_SIZE);
+    hook_make_trampoline(target, slot->backup, tramp);
+    if (mprotect(tramp, pageSize, PROT_READ | PROT_EXEC) != 0) {
+        diag_log("★ [%s] trampoline mprotect RX failed: %s\n", name, strerror(errno));
+        munmap(tramp, pageSize);
+        return false;
+    }
+    __asm__ __volatile__("dsb ish; isb" ::: "memory");
+
     if (hook_install(target, (uintptr_t)hook_fn, slot->backup)) {
-        hook_make_trampoline(target, slot->backup, tramp_mem);
         slot->target_addr = target;
-        slot->orig_fn = (void*)tramp_mem;
+        slot->orig_fn = (void*)tramp;
         slot->installed = true;
         diag_log("★ [%s] installed @ 0x%lx (orig=%p, d=%d)\n",
-                 name, (unsigned long)target, (void*)tramp_mem, depth);
+                 name, (unsigned long)target, (void*)tramp, depth);
         return true;
     }
+    munmap(tramp, pageSize);
     diag_log("★ [%s] hook_install FAILED @ 0x%lx\n",
              name, (unsigned long)target);
     return false;
@@ -2979,6 +3136,10 @@ static bool open_shared_memory() {
         diag_log("FAIL shm magic=0x%x\n", g_shm->magic);
         munmap(g_shm, g_shm_size); g_shm = nullptr; return false;
     }
+    // 握手顺序：先写 pid，再发布 ABI。App 只有看到完整握手才会复用旧 Hook，
+    // 不会因为 dlopen 返回已有 handle、构造函数没有重新执行而误判注入成功。
+    __atomic_store_n(&g_shm->hook_pid, (int32_t)getpid(), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shm->hook_abi, VCAM_HOOK_ABI, __ATOMIC_RELEASE);
     diag_log("SHM OK inode=%lu size=%zu dim=%dx%d fmt=%d enabled=%d write_seq=%u read_seq=%u\n",
              (unsigned long)st.st_ino, g_shm_size,
              g_shm->width, g_shm->height, g_shm->format, g_shm->enabled,
@@ -3035,11 +3196,11 @@ static void install_stream_config_hooks() {
             "_ZN7android7camera313Camera3Stream19finishConfigurationEPb");
     if (start) {
         install_hook(&g_slot_cfg_start, (uintptr_t)start, (void*)hook_startConfiguration,
-                     g_tramp_page + 160, "CFG_StartConfiguration");
+                     "CFG_StartConfiguration");
     }
     if (finish) {
         install_hook(&g_slot_cfg_finish, (uintptr_t)finish, (void*)hook_finishConfiguration,
-                     g_tramp_page + 192, "CFG_FinishConfiguration");
+                     "CFG_FinishConfiguration");
     }
     if (!start || !finish) {
         diag_log("★ CFG hooks incomplete start=%p finish=%p; PROC runtime recovery remains active\n",
@@ -3064,7 +3225,7 @@ static void install_aidl_config_hook() {
     if (n == 1 && syms[0]) {
         install_hook(&g_slot_cfg_aidl, syms[0],
                      (void*)hook_aidlConfigureStreams,
-                     g_tramp_page + 224, "CFG_AidlConfigureStreams");
+                     "CFG_AidlConfigureStreams");
     } else {
         diag_log("★ AIDL CFG not installed; unique symbol required\n");
     }
@@ -3096,12 +3257,12 @@ static void install_qbc_hook() {
     if (addr_ss) {
         install_hook(&g_slot_qbc_ss, addr_ss,
                      (void*)hook_queueBufferToConsumer_SS,
-                     g_tramp_page + 64, "QBC_Shared");
+                     "QBC_Shared");
     }
     if (addr_os) {
         install_hook(&g_slot_qbc_os, addr_os,
                      (void*)hook_queueBufferToConsumer_OS,
-                     g_tramp_page + 32, "QBC_Output");
+                     "QBC_Output");
     }
 }
 
@@ -3141,22 +3302,22 @@ static void install_rbc_hook() {
     if (addr_os) {
         install_hook(&g_slot_rbc_os, addr_os,
                      (void*)hook_returnBufferCheckedLocked_OS,
-                     g_tramp_page + 96, "RBC_Output");
+                     "RBC_Output");
     }
     if (addr_os_nr) {
         install_hook(&g_slot_rbc_os_no_readout, addr_os_nr,
                      (void*)hook_returnBufferCheckedLocked_OS_NoReadout,
-                     g_tramp_page + 256, "RBC_Output_NoReadout");
+                     "RBC_Output_NoReadout");
     }
     if (addr_os_legacy) {
         install_hook(&g_slot_rbc_os_legacy, addr_os_legacy,
                      (void*)hook_returnBufferCheckedLocked_OS_Legacy,
-                     g_tramp_page + 288, "RBC_Output_Legacy");
+                     "RBC_Output_Legacy");
     }
     if (addr_ss) {
         install_hook(&g_slot_rbc_ss, addr_ss,
                      (void*)hook_returnBufferCheckedLocked_SS,
-                     g_tramp_page + 128, "RBC_Shared");
+                     "RBC_Shared");
     }
     if (!addr_os && !addr_os_nr && !addr_os_legacy && !addr_ss) {
         diag_log("★ RBC unavailable; PROC/QBC paths remain active\n");
@@ -3191,7 +3352,7 @@ static void install_proc_hook() {
     }
     if (chosen) {
         install_hook(&g_slot_proc, chosen, (void*)hook_proc_camera3,
-                     g_tramp_page, "ProcCap_camera3");
+                     "ProcCap_camera3");
     } else {
         diag_log("★ PROC no compatible C-result symbol; QBC remains active\n");
     }
@@ -3200,43 +3361,23 @@ static void install_proc_hook() {
 // ─── 入口 ────────────────────────────────────────────────────────────────
 __attribute__((constructor))
 static void vcam_hook_init() {
-    diag_log("=== START pid=%d build=2.0.78-jpeg-origin-loop-rebuild ===\n", getpid());
-    usleep(100000);
+    diag_log("=== START pid=%d build=2.0.80-foreground-seamless-loop-photo ===\n", getpid());
 
     load_ahb_symbols();
-    usleep(100000);
 
     if (!open_shared_memory()) return;
-    usleep(100000);
 
     load_stream_info_symbols();
-    usleep(100000);
-
-    g_tramp_page = (uint8_t*)mmap(nullptr, 4096,
-        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_tramp_page == MAP_FAILED) {
-        diag_log("FAIL mmap tramp\n"); return;
-    }
-    usleep(100000);
 
     install_stream_config_hooks();
-    usleep(100000);
 
     install_aidl_config_hook();
-    usleep(100000);
 
     install_qbc_hook();
-    usleep(100000);
 
     install_rbc_hook();
-    usleep(100000);
 
     install_proc_hook();
-    usleep(100000);
-
-    if (mprotect(g_tramp_page, 4096, PROT_READ | PROT_EXEC) != 0) {
-        diag_log("FAIL mprotect tramp\n"); return;
-    }
 
     diag_log("=== DONE CFG_Start=%d CFG_Finish=%d AIDL_CFG=%d QBC_OS=%d QBC_SS=%d "
              "RBC_OS=%d RBC_OS_NR=%d RBC_OS_OLD=%d RBC_SS=%d ProcCap=%d ===\n",
