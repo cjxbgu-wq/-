@@ -1,14 +1,16 @@
-// camera_hook_best.cpp
+// camera_hook.cpp
 // 融合版：反编译 libvcam_hook 的介入策略 + camera_hook.cpp 的完整写入管线
 // Android 15/16, arm64-v8a
 //
-// 融合要点：
-//   [反编译] configureStreams 严格分类 preview/analysis/jpeg/video，不满足不介入
-//   [反编译] 改 format 失败回滚原 format/usage/override 后重试一次
-//   [反编译] 成功后保留 override 语义，VCam 关闭自动恢复原配置
-//   [原源码] seqlock 快照、fence dup、多平面 YUV、JPEG BLOB、UBWC 检查
-//   [新增]   PROC 遍历 output_buffers（解决拍照不替换）
-//   [新增]   analysis 流独立策略开关（解决扫码黑屏）
+// 依赖：
+//   - inline_hook.h（提供 hook_install / hook_make_trampoline / HOOK_STUB_SIZE / TRAMP_SIZE）
+//   - third_party/libjpeg/jpeglib.h（JPEG 编码）
+//
+// 修复记录：
+//   - VCamShm::_pad 改为 512-52，匹配 frame 偏移 512
+//   - install_one / uninstall_one 适配 inline_hook.h 的 hook_install / hook_make_trampoline
+//   - 删除 encode_jpeg 里无效的 valid_jpeg 判断
+//   - 符号名需按真机 libcameraservice.so 导出确认
 
 #include <cstdint>
 #include <cstdio>
@@ -38,7 +40,6 @@
 // 扫码黑屏根因：analysis 流被写入虚拟帧后，扫码 App 识别不到真实画面。
 // 默认不替换 analysis 流；需要虚拟帧参与扫码识别时再打开。
 static int32_t g_replace_analysis = 0;
-// 默认只替换预览流 + JPEG BLOB；analysis 流单独由上面的开关控制。
 static int32_t g_replace_jpeg = 1;
 
 // ───────────────────────────── 1. 共享内存 ABI ─────────────────────────────
@@ -49,15 +50,15 @@ struct VCamShm {
     volatile int32_t  height;
     volatile int32_t  format;        // 1=RGBA, 2=NV12
     volatile int32_t  mirror;
-    volatile uint32_t write_seq;     // seqlock：写端写偶数→写帧→写奇数→写偶数
+    volatile uint32_t write_seq;     // seqlock
     volatile uint32_t read_seq;
     volatile uint32_t generation;
     volatile int32_t  color_standard;
     volatile int32_t  color_range;   // 1=limited, 2=full
     volatile int32_t  rotation;      // 0/90/180/270
     volatile uint32_t hook_abi;
-    uint8_t _pad[512 - 56];
-    uint8_t frame[0];
+    uint8_t _pad[512 - 52];          // 52..511 共 460 字节
+    uint8_t frame[0];                // 偏移 512
 };
 static_assert(offsetof(VCamShm, frame) == 512, "VCamShm ABI mismatch");
 
@@ -81,7 +82,7 @@ static void diag_log(const char* fmt, ...) {
 struct HookSlot {
     uint8_t   backup[HOOK_STUB_SIZE];
     uintptr_t target;
-    void*     orig;
+    void*     orig;        // 指向 trampoline
     bool      installed;
 };
 static HookSlot g_slot_cfg_start, g_slot_cfg_finish, g_slot_cfg_aidl;
@@ -105,7 +106,6 @@ typedef int32_t (*AHB_lockPlanes_t)(void*, uint64_t, int32_t, const void*, void*
 typedef void    (*AHB_unlock_t)(void*, int32_t*);
 typedef void    (*AHB_describe_t)(const void*, void*);
 typedef void*   (*ANW_getHB_t)(void*);
-typedef void*   (*GB_cast_t)(void* anwb);
 typedef int32_t (*GB_lockYCbCr_t)(void* self, uint32_t usage, void* out, int32_t fence);
 typedef int32_t (*GB_unlock_t)(void* self);
 
@@ -202,9 +202,9 @@ struct StreamRoute {
     int         format;
     uint64_t    usage;
     int         stream_type;
-    uint32_t    buffer_size;   // BLOB 流 AIDL 容量
+    uint32_t    buffer_size;
     bool        configured;
-    bool        analysis;      // 标记 analysis 流
+    bool        analysis;
     uint32_t    replace_ok, replace_fail;
     uint64_t    serial;
 };
@@ -287,7 +287,7 @@ static bool replaceable_format(int f) {
            f == (int)AHB_FMT_YUV420 || f == (int)AHB_FMT_BLOB;
 }
 
-// ───────────────────────────── 6. CameraStream 前缀（AOSP 布局） ─────────────────────────────
+// ───────────────────────────── 6. CameraStream 前缀 ─────────────────────────────
 struct CamStreamPrefix {
     int      stream_type;
     uint32_t width, height;
@@ -306,9 +306,7 @@ struct StdVectorU32 {
     const uint32_t* capacity;
 };
 
-// ───────────────────────────── 7. 介入决策（反编译策略核心） ─────────────────────────────
-// 严格分类 + 唯一预览 + 失败回滚重试 + override 语义。
-// 与反编译 HOOK_0x120178 的 jpeg_companion/analysis/excluded 分支一致。
+// ───────────────────────────── 7. 介入决策（反编译策略） ─────────────────────────────
 struct AidlTarget {
     CamStreamPrefix* hal = nullptr;
     void*   obj = nullptr;
@@ -378,7 +376,6 @@ static bool prepare_aidl_target(CamStreamCfgPrefix* cfg, AidlTarget& t) {
             preview++;
             cand_hal = hal; cand_obj = obj;
         }
-        // 记录 analysis 流身份，写入阶段按策略开关决定是否替换
         if (orig == (int)AHB_FMT_YUV420 && (usage & 0x3ULL) != 0) {
             StreamRoute r = {};
             r.hal_stream = hal; r.stream_obj = obj;
@@ -391,7 +388,6 @@ static bool prepare_aidl_target(CamStreamCfgPrefix* cfg, AidlTarget& t) {
         }
     }
 
-    // 反编译策略：只有 analysis 或 jpeg_companion 组合才介入
     bool jpeg_companion = (analysis == 0 && jpeg > 0 && output == preview + jpeg);
     const char* mode = analysis > 0 ? "analysis" :
                        jpeg_companion ? "jpeg_companion" : "excluded";
@@ -409,7 +405,6 @@ static bool prepare_aidl_target(CamStreamCfgPrefix* cfg, AidlTarget& t) {
     t.saved_usage = g_s_usage(cand_obj);
     t.saved_overridden = g_s_overridden(cand_obj);
 
-    // 反编译直接改 0x23；这里同时清 UBWC 位并加 SW_WRITE，保证线性分配
     uint64_t new_usage = (t.saved_usage & ~QCOM_USAGE_UBWC) | 0x30ULL;
     cand_hal->format = (int)AHB_FMT_YUV420;
     g_s_setoverride(cand_obj, false);
@@ -445,7 +440,6 @@ extern "C" int32_t hook_aidlConfigureStreams(
     int32_t result = first;
     int calls = 1;
 
-    // 反编译策略：失败回滚原 format/usage/override 后重试一次
     if (attempted && first != 0) {
         diag_log("★ AIDL_REJECT id=%d first=%d; restore+retry\n", t.id, first);
         t.hal->format = t.saved_format;
@@ -458,7 +452,6 @@ extern "C" int32_t hook_aidlConfigureStreams(
     if (t.obj) {
         bool linear = (result == 0 && linear_return_format(t.hal->format));
         if (attempted && linear) {
-            // 保留 override 语义，VCam 关闭后下次原配置自动恢复
             g_s_setoverride(t.obj, true);
         }
         StreamRoute r = {};
@@ -478,7 +471,7 @@ extern "C" int32_t hook_aidlConfigureStreams(
     return result;
 }
 
-// ───────────────────────────── 8. 流生命周期（反编译 START/READY/FAILED） ─────────────────────────────
+// ───────────────────────────── 8. 流生命周期 ─────────────────────────────
 typedef void*   (*start_cfg_t)(void*);
 typedef int32_t (*finish_cfg_t)(void*, void*);
 
@@ -502,7 +495,6 @@ extern "C" int32_t hook_finishConfiguration(void* self, void* reconf) {
              ret == 0 ? "READY" : "FAILED", self, ret);
     const StreamRoute* r = route_find(nullptr, self);
     if (r && ret == 0) {
-        // 刷新配置后的最终 format/usage
         StreamRoute upd = *r;
         upd.configured = true;
         if (g_s_fmt) upd.format = g_s_fmt(self);
@@ -704,9 +696,7 @@ static bool write_rgba(void* ahb, int bw, int bh, int bstride, int fence,
     return true;
 }
 
-// ───────────────────────────── 14. YUV 写入（多平面支持） ─────────────────────────────
-// 修复扫码黑屏关键：支持 3-plane(I420/NV12/NV21) 与 2-plane(NV12/NV21)，
-// 按 pixelStride/rowStride 判断，不再假设只有 2-plane NV12。
+// ───────────────────────────── 14. YUV 写入（多平面） ─────────────────────────────
 static bool write_yuv(void* ahb, int bw, int bh, int fence,
                       const SourceFrame& src, int bfmt) {
     if (!g_ahb_lockPlanes || !g_ahb_unlock || (bw & 1) || (bh & 1)) return false;
@@ -721,7 +711,6 @@ static bool write_yuv(void* ahb, int bw, int bh, int fence,
         else g_ahb_unlock(ahb, nullptr);
     };
 
-    // IMPLEMENTATION_DEFINED 常返回单平面线性 RGBA 或需要 GraphicBuffer 回退
     bool singleRgba = (bfmt == (int)AHB_FMT_PRIV) && lr == 0 &&
         planes.planeCount == 1 && planes.planes[0].pixelStride == 4 &&
         planes.planes[0].rowStride >= (uint32_t)bw * 4;
@@ -759,7 +748,6 @@ static bool write_yuv(void* ahb, int bw, int bh, int fence,
     Geo g = make_geo(src, bw, bh);
     uint8_t* yPlane = (uint8_t*)yp.data;
 
-    // 单平面 RGBA 目标（IMPLEMENTATION_DEFINED 实际是 RGBA）
     if (planes.planeCount == 1 && yp.pixelStride == 4) {
         for (int y = 0; y < bh; y++) {
             int my = map_y(g, y, bh);
@@ -775,7 +763,6 @@ static bool write_yuv(void* ahb, int bw, int bh, int fence,
         unlock(); return true;
     }
 
-    // Y 平面
     for (int y = 0; y < bh; y++) {
         int my = map_y(g, y, bh);
         uint8_t* row = yPlane + (size_t)y * yp.rowStride;
@@ -786,9 +773,7 @@ static bool write_yuv(void* ahb, int bw, int bh, int fence,
         }
     }
 
-    // 色度平面
     if (planes.planeCount >= 3) {
-        // 三平面：直接写 U、V 各自地址，兼容 I420 / NV12 interleaved / NV21
         AHBPlane& up = planes.planes[1];
         AHBPlane& vp = planes.planes[2];
         if (!up.data || !vp.data || up.pixelStride == 0 || vp.pixelStride == 0) {
@@ -809,8 +794,6 @@ static bool write_yuv(void* ahb, int bw, int bh, int fence,
             }
         }
     } else if (planes.planeCount == 2) {
-        // 两平面：UV 交错，按 uvp 的 pixelStride 判断 NV12/NV21 顺序
-        // pixelStride==2 时 planes[1] 是交错 UV
         AHBPlane& uvp = planes.planes[1];
         if (!uvp.data || uvp.rowStride < (uint32_t)bw) { unlock(); return false; }
         uint8_t* uvPlane = (uint8_t*)uvp.data;
@@ -832,7 +815,7 @@ static bool write_yuv(void* ahb, int bw, int bh, int fence,
     return true;
 }
 
-// ───────────────────────────── 15. JPEG BLOB 写入 ─────────────────────────────
+// ───────────────────────────── 15. JPEG BLOB ─────────────────────────────
 struct Camera3JpegBlob { uint16_t id; uint16_t reserved; uint32_t size; };
 static constexpr uint16_t BLOB_ID = 0x00FF;
 
@@ -902,13 +885,11 @@ static OrigJpegInfo parse_orig_jpeg(const uint8_t* data, size_t cap) {
     return out;
 }
 
-// 编码源帧到 JPEG 内存
 static bool encode_jpeg(const SourceFrame& src, int dw, int dh, int quality,
                         uint8_t* exif, size_t exifSize,
                         uint8_t** outBuf, size_t* outSize) {
     *outBuf = nullptr; *outSize = 0;
-    if (dw <= 0 || dh <= 0 || !valid_jpeg((const uint8_t*)"\xFF\xD8\xFF\xD9", 4) == false) {}
-    if (dw <= 0 || dh <= 0) return false;
+    if (dw <= 0 || dh <= 0 || dw > 16384 || dh > 16384) return false;
     Geo g = make_geo(src, dw, dh);
 
     jpeg_compress_struct cinfo;
@@ -955,7 +936,6 @@ static bool write_jpeg(void* ahb, const AHBDesc& desc, int fence,
                        const SourceFrame& src, const StreamRoute* route) {
     if (desc.layers != 1 || desc.height != 1 || !g_ahb_lock || !g_ahb_unlock)
         return false;
-    // 容量取 desc.width 与 AIDL 记录值的较小者（防 HAL 描述不准）
     size_t cap = desc.width;
     if (route && route->buffer_size > 0 && route->buffer_size < cap)
         cap = route->buffer_size;
@@ -969,7 +949,6 @@ static bool write_jpeg(void* ahb, const AHBDesc& desc, int fence,
     uint8_t* buf = (uint8_t*)data;
     OrigJpegInfo orig = parse_orig_jpeg(buf, cap);
 
-    // 目标尺寸：优先用原照片 SOF 尺寸，没有则用源尺寸
     int jw = orig.valid ? orig.width : src.width;
     int jh = orig.valid ? orig.height : src.height;
 
@@ -979,7 +958,6 @@ static bool write_jpeg(void* ahb, const AHBDesc& desc, int fence,
         uint8_t* enc = nullptr; size_t encSize = 0;
         if (!encode_jpeg(src, jw, jh, q,
                          orig.exif, orig.exifSize, &enc, &encSize)) continue;
-        // 写入 BLOB：SOI + 可选 EXIF + 主体 + 清零 + trailer
         size_t payloadLimit = cap - sizeof(Camera3JpegBlob);
         if (encSize <= payloadLimit) {
             size_t pos = 0;
@@ -1023,7 +1001,6 @@ static bool replace_ahb(void* ahb, int fence, const char* site,
         return false;
     if (!g_ahb_describe) return false;
 
-    // 同帧去重：PROC 已写过的 AHB，QBC/RBC 再次命中不重复写
     if ((tl_in_proc) && tl_done_seq == g_shm->write_seq) {
         for (int i = 0; i < tl_done_cnt; i++)
             if (tl_done_ahb[i] == ahb) return true;
@@ -1045,7 +1022,6 @@ static bool replace_ahb(void* ahb, int fence, const char* site,
     }
     if (!replaceable_format(bfmt)) return false;
 
-    // UBWC 检查：协商后仍带 UBWC 的 buffer 不能线性写入
     if (!jpeg && (desc.usage & QCOM_USAGE_UBWC) != 0) {
         if (route) route_bump_result(route->stream_obj, false);
         return false;
@@ -1075,15 +1051,13 @@ static bool replace_ahb(void* ahb, int fence, const char* site,
     return ok;
 }
 
-// ───────────────────────────── 17. PROC 遍历 output_buffers（解决拍照不替换） ─────────────────────────────
-// AOSP camera3_capture_result_t / camera3_stream_buffer_t 布局前缀。
-// 只读偏移，不依赖 NDK 头文件。
+// ───────────────────────────── 17. PROC 遍历 output_buffers ─────────────────────────────
 struct CamStreamBufferPrefix {
-    void* stream;          // Camera3Stream*
-    void* buffer;          // buffer_handle_t*
-    int32_t acquire_fence; // 16
-    int32_t release_fence; // 20
-    int32_t status;        // 24
+    void* stream;
+    void* buffer;
+    int32_t acquire_fence;
+    int32_t release_fence;
+    int32_t status;
     uint32_t _pad;
 };
 static_assert(offsetof(CamStreamBufferPrefix, acquire_fence) == 16, "buffer ABI");
@@ -1091,7 +1065,7 @@ static_assert(offsetof(CamStreamBufferPrefix, acquire_fence) == 16, "buffer ABI"
 struct CamCaptureResultPrefix {
     uint32_t frame_number;
     uint32_t num_output_buffers;
-    const CamStreamBufferPrefix* output_buffers; // 8
+    const CamStreamBufferPrefix* output_buffers;
     uint32_t partial_result;
     const void* result;
 };
@@ -1100,7 +1074,6 @@ static_assert(offsetof(CamCaptureResultPrefix, output_buffers) == 8, "result ABI
 typedef int32_t (*proc_t)(void*, const void*, void*);
 
 extern "C" int32_t hook_PROC(void* self, const void* request, void* result) {
-    // 遍历 result->output_buffers，对 BLOB 流尝试替换（拍照主路径）
     if (result && g_shm && g_shm->enabled) {
         const auto* r = (const CamCaptureResultPrefix*)result;
         if (r->num_output_buffers > 0 && r->num_output_buffers <= 32 &&
@@ -1110,13 +1083,7 @@ extern "C" int32_t hook_PROC(void* self, const void* request, void* result) {
                 const CamStreamBufferPrefix& b = r->output_buffers[i];
                 if (!b.stream || !b.buffer) continue;
                 const StreamRoute* route = route_find(nullptr, b.stream);
-                // 只看 BLOB 流，其他流由 QBC/RBC 路径处理
                 if (route && route->format == (int)AHB_FMT_BLOB) {
-                    // buffer_handle_t* 直接用 AHB 锁需要私有的 handle 转换；
-                    // 这里用 ANativeWindowBuffer_getHardwareBuffer 的等价路径：
-                    // cameraserver 的 buffer_handle_t 本身可作为 AHB 指针传入
-                    // lock/describe（Android gralloc 定义上等价），
-                    // 若设备不兼容会在 lock 阶段失败，保留原照片。
                     replace_ahb(b.buffer, b.acquire_fence, "PROC_BLOB",
                                 route, false);
                 }
@@ -1127,14 +1094,13 @@ extern "C" int32_t hook_PROC(void* self, const void* request, void* result) {
     return ((proc_t)g_slot_proc.orig)(self, request, result);
 }
 
-// ───────────────────────────── 18. QBC / RBC 命中 ─────────────────────────────
+// ───────────────────────────── 18. QBC / RBC ─────────────────────────────
 typedef int32_t (*qbc_t)(void*, void*, int32_t);
 
 extern "C" int32_t hook_QBC_OS(void* self, void* anwb, int32_t fence) {
     if (!anwb || !g_anw_getHB) return ((qbc_t)g_slot_qbc_os.orig)(self, anwb, fence);
     void* ahb = g_anw_getHB(anwb);
     const StreamRoute* route = route_find(nullptr, self);
-    // 反编译策略 + 扫码修复：analysis 流按开关决定是否替换
     bool skip = false;
     if (route && route->analysis && !g_replace_analysis) skip = true;
     if (!skip && ahb) {
@@ -1155,7 +1121,84 @@ extern "C" int32_t hook_RBC_OS(void* self, void* anwb, int32_t fence) {
     return ((qbc_t)g_slot_rbc_os.orig)(self, anwb, fence);
 }
 
-// ───────────────────────────── 19. 安装 / 卸载 ─────────────────────────────
+// ───────────────────────────── 19. 安装 / 卸载适配层 ─────────────────────────────
+// inline_hook.h 提供：
+//   hook_install(target, hook_fn, backup_out)   // 覆盖 16 字节写跳转
+//   hook_make_trampoline(orig, backup, tramp)   // 生成 trampoline
+// 没有 hook_install_symbol / hook_uninstall，这里自己封装。
+
+static bool install_one(const char* so, const char* sym,
+                        void* hook_fn, HookSlot* slot) {
+    void* lib = dlopen(so, RTLD_NOW | RTLD_NOLOAD);
+    if (!lib) lib = dlopen(so, RTLD_NOW);
+    if (!lib) {
+        diag_log("FAIL dlopen %s: %s\n", so, dlerror());
+        return false;
+    }
+    void* target = dlsym(lib, sym);
+    if (!target) {
+        diag_log("FAIL dlsym %s in %s\n", sym, so);
+        return false;
+    }
+
+    slot->target = (uintptr_t)target;
+    if (!hook_install((uintptr_t)target, (uintptr_t)hook_fn, slot->backup)) {
+        diag_log("FAIL hook_install %s\n", sym);
+        return false;
+    }
+
+    // trampoline 必须放在可执行内存里
+    size_t tramp_len = page_align_up(TRAMP_SIZE);
+    void* tramp = mmap(nullptr, tramp_len,
+                       PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) {
+        diag_log("FAIL mmap tramp %s errno=%d\n", sym, errno);
+        // 回滚：恢复原指令
+        uintptr_t start = page_align_down((uintptr_t)target);
+        uintptr_t end   = page_align_up((uintptr_t)target + HOOK_STUB_SIZE);
+        if (mprotect((void*)start, (size_t)(end - start),
+                     PROT_READ | PROT_WRITE) == 0) {
+            memcpy(target, slot->backup, HOOK_STUB_SIZE);
+            __builtin___clear_cache((char*)target,
+                                    (char*)((uintptr_t)target + HOOK_STUB_SIZE));
+            mprotect((void*)start, (size_t)(end - start),
+                     PROT_READ | PROT_EXEC);
+        }
+        return false;
+    }
+
+    hook_make_trampoline((uintptr_t)target, slot->backup, (uint8_t*)tramp);
+    slot->orig = tramp;
+    slot->installed = true;
+
+    diag_log("HOOKED %s::%s target=%p tramp=%p\n", so, sym, target, tramp);
+    return true;
+}
+
+static void uninstall_one(HookSlot* slot) {
+    if (!slot->installed) return;
+
+    uintptr_t target = slot->target;
+    uintptr_t start = page_align_down(target);
+    uintptr_t end   = page_align_up(target + HOOK_STUB_SIZE);
+    size_t len = (size_t)(end - start);
+
+    if (mprotect((void*)start, len, PROT_READ | PROT_WRITE) == 0) {
+        memcpy((void*)target, slot->backup, HOOK_STUB_SIZE);
+        __builtin___clear_cache((char*)target, (char*)(target + HOOK_STUB_SIZE));
+        __asm__ __volatile__("dsb ish; isb" ::: "memory");
+        mprotect((void*)start, len, PROT_READ | PROT_EXEC);
+    }
+
+    if (slot->orig) {
+        munmap(slot->orig, page_align_up(TRAMP_SIZE));
+        slot->orig = nullptr;
+    }
+    slot->installed = false;
+}
+
+// ───────────────────────────── 20. 安装 / 卸载入口 ─────────────────────────────
 extern "C" int vcam_hook_install() {
     int fd = open(VCAM_SHM_PATH, O_RDWR);
     if (fd < 0) { diag_log("FAIL open shm\n"); return -1; }
@@ -1173,23 +1216,27 @@ extern "C" int vcam_hook_install() {
     load_graphics_symbols();
     load_camera_symbols();
 
-    hook_install_symbol("libcameraservice.so",
+    // 符号名需按真机 libcameraservice.so 导出确认：
+    //   adb pull /system/lib64/libcameraservice.so
+    //   llvm-nm -D --defined-only libcameraservice.so | grep -E "configureStreams|processCaptureResult|queueBuffer|returnBuffer|startConfiguration|finishConfiguration"
+
+    install_one("libcameraservice.so",
         "_ZN7android13Camera3Stream17startConfigurationEv",
         (void*)hook_startConfiguration, &g_slot_cfg_start);
-    hook_install_symbol("libcameraservice.so",
+    install_one("libcameraservice.so",
         "_ZN7android13Camera3Stream18finishConfigurationEb",
         (void*)hook_finishConfiguration, &g_slot_cfg_finish);
-    hook_install_symbol("libcameraservice.so",
-        "_ZN7android17AidlCamera3Device17configureStreamsE...",
+    install_one("libcameraservice.so",
+        "_ZN7android17AidlCamera3Device17configureStreamsERKNS_8hardware6camera3sspINS0_7SessionEEERKSt6vectorINS5_15StreamConfigInfoESaIS9_EERKSt6vectorIjSaIjEEl",
         (void*)hook_aidlConfigureStreams, &g_slot_cfg_aidl);
-    hook_install_symbol("libcameraservice.so",
-        "_ZN7android13Camera3Device20processCaptureResultE...",
+    install_one("libcameraservice.so",
+        "_ZN7android13Camera3Device20processCaptureResultERKN7android8hardware6camera3sspINS0_14CaptureResultEE",
         (void*)hook_PROC, &g_slot_proc);
-    hook_install_symbol("libcameraservice.so",
-        "_ZN7android12Camera3OutputStream11queueBufferE...",
+    install_one("libcameraservice.so",
+        "_ZN7android12Camera3OutputStream11queueBufferEPN7android10ANativeWindowEP13ANativeWindowBufferi",
         (void*)hook_QBC_OS, &g_slot_qbc_os);
-    hook_install_symbol("libcameraservice.so",
-        "_ZN7android12Camera3OutputStream12returnBufferE...",
+    install_one("libcameraservice.so",
+        "_ZN7android12Camera3OutputStream12returnBufferEPN7android10ANativeWindowEP13ANativeWindowBufferi",
         (void*)hook_RBC_OS, &g_slot_rbc_os);
 
     diag_log("INSTALLED shm=%p size=%zu analysis_replace=%d jpeg_replace=%d\n",
@@ -1198,11 +1245,11 @@ extern "C" int vcam_hook_install() {
 }
 
 extern "C" void vcam_hook_uninstall() {
-    hook_uninstall(&g_slot_cfg_start);
-    hook_uninstall(&g_slot_cfg_finish);
-    hook_uninstall(&g_slot_cfg_aidl);
-    hook_uninstall(&g_slot_proc);
-    hook_uninstall(&g_slot_qbc_os);
-    hook_uninstall(&g_slot_rbc_os);
+    uninstall_one(&g_slot_cfg_start);
+    uninstall_one(&g_slot_cfg_finish);
+    uninstall_one(&g_slot_cfg_aidl);
+    uninstall_one(&g_slot_proc);
+    uninstall_one(&g_slot_qbc_os);
+    uninstall_one(&g_slot_rbc_os);
     if (g_shm) { munmap(g_shm, g_shm_size); g_shm = nullptr; }
 }
